@@ -66,12 +66,17 @@ jobs:
 
           version="${tag#dsh-v}"
 
+          # 注意：本 job 没有 checkout，工作区不是 git 仓库，gh 无法自行推断仓库，
+          # 必须显式 -R。以前漏了 -R，gh 必然失败 → 判定成「从未构建」。
+          # 另外只认「Release 存在且已带产物」，避免空 Release（上次上传失败）被误判为已完成。
           if [ "${FORCE}" = "true" ]; then
             build=true
             reason="手动强制重建"
-          elif gh release view "${tag}" >/dev/null 2>&1; then
+          elif existing_assets="$(gh release view "${tag}" -R "${GITHUB_REPOSITORY}" \
+                 --json assets --jq '.assets | length' 2>/dev/null)" \
+               && [ "${existing_assets:-0}" -gt 0 ]; then
             build=false
-            reason="本仓库已存在 ${tag} 的 Release"
+            reason="本仓库已存在 ${tag} 的 Release（${existing_assets} 个产物）"
           else
             build=true
             reason="发现尚未构建的上游 Release"
@@ -243,6 +248,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.resolve.outputs.tag }}
           VERSION: ${{ needs.resolve.outputs.version }}
           ASSET: ${{ steps.locate.outputs.path }}
@@ -269,15 +275,19 @@ jobs:
           点「更多信息」→「仍要运行」即可。校验完整性请对照 ``SHA256SUMS.txt``。
           "@
 
-          gh release view $env:TAG *> $null
+          # 这个 job 只 checkout 了上游到 src/，工作区根目录不是 git 仓库，
+          # gh 无法自行推断仓库，所有 gh release 命令都要显式 -R。
+          $repo = $env:GITHUB_REPOSITORY
+
+          gh release view $env:TAG -R $repo *> $null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "release $env:TAG 已存在，覆盖上传产物"
-            gh release upload $env:TAG "$env:ASSET" "$env:SUMS" --clobber
+            gh release upload $env:TAG "$env:ASSET" "$env:SUMS" --clobber -R $repo
             if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败" }
           } else {
             $channel = @('--prerelease')
             if ($env:VERSION -notmatch '-') { $channel = @('--latest') }
-            gh release create $env:TAG "$env:ASSET" "$env:SUMS" `
+            gh release create $env:TAG "$env:ASSET" "$env:SUMS" -R $repo `
               --title "DeepSeek Harness $env:VERSION (Windows x64, unsigned)" `
               --notes $notes @channel
             if ($LASTEXITCODE -ne 0) { throw "gh release create 失败" }
@@ -298,4 +308,3 @@ jobs:
           )
           $lines | ForEach-Object { Write-Host $_ }
           $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
-
