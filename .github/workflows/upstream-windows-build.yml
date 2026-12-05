@@ -1,0 +1,301 @@
+name: Build Windows installer from upstream
+
+# 上游 deepseek-ai/deepseek-harness 的 Release 只提供源码包，没有 Windows 安装程序。
+# 这个工作流定期（或手动）选取最新的上游 Release（含 alpha/rc），在 GitHub 托管的
+# windows-latest 上把源码打包成未签名的 NSIS 安装器，再作为本仓库的 Release 发布。
+# 全过程不经过本地机器。
+
+on:
+  schedule:
+    # 每 6 小时扫描一次；GitHub 的 cron 用 UTC，且排队时可能延迟几分钟到几十分钟。
+    - cron: '17 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '指定上游 tag（留空 = 自动选取最新 Release，含 alpha/rc）'
+        required: false
+        default: ''
+      force:
+        description: '即使已存在同名 Release 也强制重建'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+# 同一时间只允许一个打包任务，避免两个上游版本同时抢 runner 和发布。
+concurrency:
+  group: upstream-windows-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: deepseek-ai/deepseek-harness
+  DSH_TELEMETRY_DISABLED: '1'
+
+jobs:
+  resolve:
+    name: Resolve upstream release
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.pick.outputs.tag }}
+      version: ${{ steps.pick.outputs.version }}
+      build: ${{ steps.pick.outputs.build }}
+      reason: ${{ steps.pick.outputs.reason }}
+    steps:
+      - name: Pick latest upstream release
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ github.event.inputs.tag }}
+          FORCE: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${REQUESTED_TAG}" ]; then
+            tag="${REQUESTED_TAG}"
+          else
+            tag="$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=100" \
+              --jq '[.[] | select(.draft == false)] | sort_by(.published_at) | last | .tag_name')"
+          fi
+
+          if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then
+            echo "::error::上游没有任何已发布的 Release，无法确定 tag"
+            exit 1
+          fi
+
+          version="${tag#dsh-v}"
+
+          if [ "${FORCE}" = "true" ]; then
+            build=true
+            reason="手动强制重建"
+          elif gh release view "${tag}" >/dev/null 2>&1; then
+            build=false
+            reason="本仓库已存在 ${tag} 的 Release"
+          else
+            build=true
+            reason="发现尚未构建的上游 Release"
+          fi
+
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "build=${build}"
+            echo "reason=${reason}"
+          } >> "${GITHUB_OUTPUT}"
+
+          {
+            echo "### 上游 Release 判定"
+            echo ""
+            echo "| 项目 | 值 |"
+            echo "| --- | --- |"
+            echo "| 上游 tag | \`${tag}\` |"
+            echo "| 版本号 | \`${version}\` |"
+            echo "| 是否需要构建 | \`${build}\` |"
+            echo "| 原因 | ${reason} |"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  build:
+    name: Build ${{ needs.resolve.outputs.version }} (win-x64, unsigned)
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 330
+    steps:
+      - name: Show selection
+        shell: pwsh
+        run: |
+          Write-Host "upstream tag : ${{ needs.resolve.outputs.tag }}"
+          Write-Host "version      : ${{ needs.resolve.outputs.version }}"
+          Write-Host "reason       : ${{ needs.resolve.outputs.reason }}"
+
+      - name: Checkout upstream source
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM_REPO }}
+          ref: ${{ needs.resolve.outputs.tag }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      # 仓库检出在 D: 盘（工作区所在盘），把 pnpm 的全局 store 也放到同一个盘，
+      # 免得几个 GB 的依赖把系统盘塞满。必须在 setup-node 之前设好，避免缓存路径不一致。
+      - name: Configure pnpm store location
+        shell: pwsh
+        run: |
+          $storeRoot = Join-Path ([IO.Path]::GetPathRoot($env:GITHUB_WORKSPACE)) '.pnpm-store'
+          "PNPM_CONFIG_STORE_DIR=$storeRoot" >> $env:GITHUB_ENV
+          Write-Host "pnpm store: $storeRoot"
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v5.0.0
+        with:
+          version: 11.28.5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '^24.22.3'
+
+      - name: Report disk space
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem |
+            Select-Object Name, @{ n = 'FreeGB'; e = { [math]::Round($_.Free / 1GB, 1) } } |
+            Format-Table -AutoSize | Out-String | Write-Host
+
+      - name: Free disk space (best effort)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $candidates = @(
+            (Join-Path $env:ProgramFiles 'Android\android-sdk'),
+            (Join-Path $env:ProgramFiles 'Google\Chrome')
+          ) + @(Get-Item (Join-Path $env:ProgramFiles 'Microsoft\jdk-*') -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          foreach ($path in $candidates) {
+            if (Test-Path -LiteralPath $path) {
+              Write-Host "removing $path"
+              Remove-Item -LiteralPath $path -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          }
+          Get-PSDrive -PSProvider FileSystem |
+            Select-Object Name, @{ n = 'FreeGB'; e = { [math]::Round($_.Free / 1GB, 1) } } |
+            Format-Table -AutoSize | Out-String | Write-Host
+
+      # 上游把本地打包所需的变量放在 apps/desktop/.env.windows（被 .gitignore 忽略），
+      # 干净 checkout 里必须自己造一份，否则 prepare:runtime 会直接报缺少 origin。
+      # 取值与官方安装包 app.asar 里烘焙的 dshMandatoryUpdatePolicy 一致。
+      - name: Write local packaging settings
+        shell: pwsh
+        working-directory: src
+        run: |
+          $lines = @(
+            'DSH_DESKTOP_APP_ID=com.deepseek.dsh'
+            'DSH_DESKTOP_AUTO_UPDATE_ENV=production'
+            'DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=https://harness.deepseek.com'
+            'DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=7'
+            'DSH_DESKTOP_WINDOWS_PACK_CONCURRENCY=4'
+          )
+          $target = 'apps/desktop/.env.windows'
+          Set-Content -LiteralPath $target -Value $lines -Encoding utf8NoBOM
+          Write-Host "wrote $target"
+          Get-Content -LiteralPath $target | ForEach-Object { Write-Host "  $_" }
+
+      - name: Install dependencies
+        working-directory: src
+        run: pnpm install --frozen-lockfile
+
+      # 先把工具链（tar / pwsh 7 / VS C++ 生成工具）验一遍，几十秒内就能暴露环境问题。
+      - name: Preflight toolchain
+        working-directory: src
+        run: pnpm run package:desktop:win:x64 --check --unsigned
+
+      - name: Build unsigned installer
+        working-directory: src
+        run: pnpm run package:desktop:win:x64 --unsigned
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+
+      - name: Locate installer
+        id: locate
+        shell: pwsh
+        working-directory: src
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = 'apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts'
+          if (-not (Test-Path -LiteralPath $dir)) { throw "unsigned 产物目录不存在: $dir" }
+
+          Get-ChildItem -LiteralPath $dir -Recurse -File |
+            Select-Object FullName, @{ n = 'MB'; e = { [math]::Round($_.Length / 1MB, 1) } } |
+            Format-Table -AutoSize | Out-String | Write-Host
+
+          $exe = Get-ChildItem -LiteralPath $dir -Filter '*.exe' -File |
+            Sort-Object Length -Descending | Select-Object -First 1
+          if ($null -eq $exe) { throw "在 $dir 下没有找到 .exe 安装程序" }
+
+          $name = "DeepSeek-Harness-${{ needs.resolve.outputs.version }}-win-x64-unsigned.exe"
+          $out = Join-Path $env:RUNNER_TEMP $name
+          Copy-Item -LiteralPath $exe.FullName -Destination $out -Force
+          if (-not (Test-Path -LiteralPath $out)) { throw "复制安装程序失败: $out" }
+
+          $hash = (Get-FileHash -LiteralPath $out -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sums = Join-Path $env:RUNNER_TEMP 'SHA256SUMS.txt'
+          "$hash  $name" | Set-Content -LiteralPath $sums -Encoding ascii
+
+          "path=$out" >> $env:GITHUB_OUTPUT
+          "name=$name" >> $env:GITHUB_OUTPUT
+
+          Write-Host "installer : $out"
+          Write-Host "size      : $([math]::Round((Get-Item -LiteralPath $out).Length / 1MB, 1)) MB"
+          Write-Host "sha256    : $hash"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: win-x64-unsigned-${{ needs.resolve.outputs.version }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            ${{ steps.locate.outputs.path }}
+            ${{ runner.temp }}/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.resolve.outputs.tag }}
+          VERSION: ${{ needs.resolve.outputs.version }}
+          ASSET: ${{ steps.locate.outputs.path }}
+          ASSET_NAME: ${{ steps.locate.outputs.name }}
+          SUMS: ${{ runner.temp }}/SHA256SUMS.txt
+        run: |
+          # 注意：这里不要设 $ErrorActionPreference = 'Stop'。gh 在 Release 不存在时会往
+          # stderr 写内容，配合 Stop 会变成终止性错误；改为显式检查 $LASTEXITCODE。
+          $commit = (git -C src rev-parse HEAD).Trim()
+          $now = (Get-Date).ToUniversalTime().ToString('yyyy-MM-dd HH:mm')
+          $notes = @"
+          由 GitHub Actions 自动构建：上游 [deepseek-ai/deepseek-harness](https://github.com/deepseek-ai/deepseek-harness) 的 ``$env:TAG`` 源码 → Windows x64 安装程序。
+
+          | 项目 | 值 |
+          | --- | --- |
+          | 版本 | ``$env:VERSION`` |
+          | 上游 tag | ``$env:TAG`` |
+          | 上游提交 | ``$commit`` |
+          | 构建时间（UTC） | ``$now`` |
+          | 文件 | ``$env:ASSET_NAME`` |
+          | 签名 | 未签名（unsigned） |
+
+          **这个安装器没有代码签名**，首次运行时 Windows SmartScreen 会拦截：
+          点「更多信息」→「仍要运行」即可。校验完整性请对照 ``SHA256SUMS.txt``。
+          "@
+
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "release $env:TAG 已存在，覆盖上传产物"
+            gh release upload $env:TAG "$env:ASSET" "$env:SUMS" --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release upload 失败" }
+          } else {
+            $channel = @('--prerelease')
+            if ($env:VERSION -notmatch '-') { $channel = @('--latest') }
+            gh release create $env:TAG "$env:ASSET" "$env:SUMS" `
+              --title "DeepSeek Harness $env:VERSION (Windows x64, unsigned)" `
+              --notes $notes @channel
+            if ($LASTEXITCODE -ne 0) { throw "gh release create 失败" }
+          }
+          Write-Host "published: https://github.com/${{ github.repository }}/releases/tag/$env:TAG"
+
+      - name: Summarize
+        if: always()
+        shell: pwsh
+        run: |
+          $lines = @(
+            '### 打包结果'
+            ''
+            "- 版本：``${{ needs.resolve.outputs.version }}``"
+            "- 上游 tag：``${{ needs.resolve.outputs.tag }}``"
+            "- 结果：${{ job.status }}"
+            "- 安装器：``${{ steps.locate.outputs.name }}``"
+          )
+          $lines | ForEach-Object { Write-Host $_ }
+          $lines | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
