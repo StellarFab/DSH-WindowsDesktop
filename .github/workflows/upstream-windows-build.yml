@@ -106,6 +106,10 @@ jobs:
     if: needs.resolve.outputs.build == 'true'
     runs-on: windows-latest
     timeout-minutes: 330
+    env:
+      # windows-latest（windows-2025-vs2026）的 MSVC 14.52 把 <experimental/coroutine> 当成编译错误，
+      # 而上游 app-cast 原生助手通过 C++/WinRT 头文件依赖它。按微软提示定义该宏降级为警告，不改上游源码。
+      CL: /D_SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
     steps:
       - name: Show selection
         shell: pwsh
