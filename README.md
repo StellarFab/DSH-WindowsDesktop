@@ -50,8 +50,8 @@ Get-FileHash .\DeepSeek-Harness-<版本>-win-x64-unsigned.exe -Algorithm SHA256
 
 工作流定义在 [`.github/workflows/upstream-windows-build.yml`](.github/workflows/upstream-windows-build.yml)：
 
-1. **定时扫描**：每 6 小时（UTC `:17`）检查 `deepseek-ai/deepseek-harness` 的最新 Release，包含 alpha / rc。
-2. **去重**：若本仓库已存在同名且带产物的 Release，则跳过；也可用 `force` 强制重建。
+1. **定时扫描**：每 6 小时（UTC `:17`）对比 `deepseek-ai/deepseek-harness` 的全部非草稿 Release，找出本仓库自最早已有版本以来漏掉的所有版本（含 alpha / rc），按发布时间升序逐个构建。
+2. **去重**：仅将本仓库已存在且带产物的 Release 视为已完成；空 Release 会自动补传，也可用 `force` 强制重建。
 3. **构建**：检出对应 tag 的源码，在 `windows-latest` 上执行上游打包脚本：
    ```powershell
    pnpm run package:desktop:win:x64 --check --unsigned

@@ -38,12 +38,11 @@ jobs:
     name: Resolve upstream release
     runs-on: ubuntu-latest
     outputs:
-      tag: ${{ steps.pick.outputs.tag }}
-      version: ${{ steps.pick.outputs.version }}
+      targets: ${{ steps.pick.outputs.targets }}
       build: ${{ steps.pick.outputs.build }}
       reason: ${{ steps.pick.outputs.reason }}
     steps:
-      - name: Pick latest upstream release
+      - name: Pick missing upstream releases
         id: pick
         env:
           GH_TOKEN: ${{ github.token }}
@@ -52,39 +51,65 @@ jobs:
         run: |
           set -euo pipefail
 
+          own_file="${RUNNER_TEMP}/own-done.json"
+          upstream_file="${RUNNER_TEMP}/upstream-releases.json"
+
+          # 分页拉取全部 Release，避免超过 100 条后误判历史版本；
+          # 且只认「Release 存在且已带产物」，避免空 Release（上传失败）被跳过。
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq -c 'add | map(select((.assets | length) > 0) | .tag_name)' > "${own_file}"
+
           if [ -n "${REQUESTED_TAG}" ]; then
-            tag="${REQUESTED_TAG}"
+            if [ "${FORCE}" = "true" ]; then
+              tags="$(jq -cn --arg t "${REQUESTED_TAG}" '[$t]')"
+              reason="手动强制重建"
+            elif jq -e --arg t "${REQUESTED_TAG}" 'index($t) != null' "${own_file}" >/dev/null; then
+              tags='[]'
+              reason="本仓库已存在 ${REQUESTED_TAG} 的 Release"
+            else
+              tags="$(jq -cn --arg t "${REQUESTED_TAG}" '[$t]')"
+              reason="手动指定构建尚未发布产物的上游 Release"
+            fi
           else
-            tag="$(gh api "repos/${UPSTREAM_REPO}/releases?per_page=100" \
-              --jq '[.[] | select(.draft == false)] | sort_by(.published_at) | last | .tag_name')"
+            gh api --paginate --slurp "repos/${UPSTREAM_REPO}/releases?per_page=100" \
+              | jq -c 'add | map(select(.draft == false) | {tag_name, published_at}) | sort_by(.published_at)' > "${upstream_file}"
+
+            if [ "$(jq 'length' "${upstream_file}")" -eq 0 ]; then
+              echo "::error::上游没有任何已发布的 Release，无法确定 tag"
+              exit 1
+            fi
+
+            # 以本仓库已有 Release 中最早发布的上游时间为起点，补齐此后所有漏掉的版本；
+            # 若本仓库还没有任何可匹配的 Release，则只取最新一条，避免首次运行回溯全部历史。
+            tags="$(jq -cn --slurpfile upstream "${upstream_file}" --slurpfile own "${own_file}" '
+              $upstream[0] as $up | $own[0] as $done
+              | ($up | map(select(.tag_name as $t | $done | index($t) != null) | .published_at) | min) as $cutoff
+              | if $cutoff == null then
+                  [$up[-1].tag_name]
+                else
+                  [$up[] | select(.published_at >= $cutoff and (.tag_name as $t | $done | index($t) == null)) | .tag_name]
+                end
+            ')"
+            count="$(echo "${tags}" | jq 'length')"
+            if [ "${count}" -gt 0 ]; then
+              reason="发现 ${count} 个尚未构建的上游 Release"
+            else
+              reason="本仓库已包含起点之后的全部上游 Release"
+            fi
           fi
 
-          if [ -z "${tag}" ] || [ "${tag}" = "null" ]; then
-            echo "::error::上游没有任何已发布的 Release，无法确定 tag"
-            exit 1
-          fi
-
-          version="${tag#dsh-v}"
-
-          # 注意：本 job 没有 checkout，工作区不是 git 仓库，gh 无法自行推断仓库，
-          # 必须显式 -R。以前漏了 -R，gh 必然失败 → 判定成「从未构建」。
-          # 另外只认「Release 存在且已带产物」，避免空 Release（上次上传失败）被误判为已完成。
-          if [ "${FORCE}" = "true" ]; then
+          targets="$(echo "${tags}" | jq -c 'map({tag: ., version: ltrimstr("dsh-v")})')"
+          count="$(echo "${targets}" | jq 'length')"
+          if [ "${count}" -gt 0 ]; then
             build=true
-            reason="手动强制重建"
-          elif existing_assets="$(gh release view "${tag}" -R "${GITHUB_REPOSITORY}" \
-                 --json assets --jq '.assets | length' 2>/dev/null)" \
-               && [ "${existing_assets:-0}" -gt 0 ]; then
+            tag_list="$(echo "${tags}" | jq -r 'map("`" + . + "`") | join(", ")')"
+          else
             build=false
-            reason="本仓库已存在 ${tag} 的 Release（${existing_assets} 个产物）"
-          else
-            build=true
-            reason="发现尚未构建的上游 Release"
+            tag_list="无"
           fi
 
           {
-            echo "tag=${tag}"
-            echo "version=${version}"
+            echo "targets=${targets}"
             echo "build=${build}"
             echo "reason=${reason}"
           } >> "${GITHUB_OUTPUT}"
@@ -94,16 +119,21 @@ jobs:
             echo ""
             echo "| 项目 | 值 |"
             echo "| --- | --- |"
-            echo "| 上游 tag | \`${tag}\` |"
-            echo "| 版本号 | \`${version}\` |"
+            echo "| 待构建数量 | \`${count}\` |"
+            echo "| 待构建 tag | ${tag_list} |"
             echo "| 是否需要构建 | \`${build}\` |"
             echo "| 原因 | ${reason} |"
           } >> "${GITHUB_STEP_SUMMARY}"
 
   build:
-    name: Build ${{ needs.resolve.outputs.version }} (win-x64, unsigned)
+    name: Build ${{ matrix.version }} (win-x64, unsigned)
     needs: resolve
     if: needs.resolve.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include: ${{ fromJSON(needs.resolve.outputs.targets) }}
     runs-on: windows-latest
     timeout-minutes: 330
     env:
@@ -114,15 +144,15 @@ jobs:
       - name: Show selection
         shell: pwsh
         run: |
-          Write-Host "upstream tag : ${{ needs.resolve.outputs.tag }}"
-          Write-Host "version      : ${{ needs.resolve.outputs.version }}"
+          Write-Host "upstream tag : ${{ matrix.tag }}"
+          Write-Host "version      : ${{ matrix.version }}"
           Write-Host "reason       : ${{ needs.resolve.outputs.reason }}"
 
       - name: Checkout upstream source
         uses: actions/checkout@v7.0.1
         with:
           repository: ${{ env.UPSTREAM_REPO }}
-          ref: ${{ needs.resolve.outputs.tag }}
+          ref: ${{ matrix.tag }}
           path: src
           fetch-depth: 1
           persist-credentials: false
@@ -222,7 +252,7 @@ jobs:
             Sort-Object Length -Descending | Select-Object -First 1
           if ($null -eq $exe) { throw "在 $dir 下没有找到 .exe 安装程序" }
 
-          $name = "DeepSeek-Harness-${{ needs.resolve.outputs.version }}-win-x64-unsigned.exe"
+          $name = "DeepSeek-Harness-${{ matrix.version }}-win-x64-unsigned.exe"
           $out = Join-Path $env:RUNNER_TEMP $name
           Copy-Item -LiteralPath $exe.FullName -Destination $out -Force
           if (-not (Test-Path -LiteralPath $out)) { throw "复制安装程序失败: $out" }
@@ -241,7 +271,7 @@ jobs:
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7.0.1
         with:
-          name: win-x64-unsigned-${{ needs.resolve.outputs.version }}
+          name: win-x64-unsigned-${{ matrix.version }}
           if-no-files-found: error
           retention-days: 14
           path: |
@@ -253,8 +283,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.resolve.outputs.tag }}
-          VERSION: ${{ needs.resolve.outputs.version }}
+          TAG: ${{ matrix.tag }}
+          VERSION: ${{ matrix.version }}
           ASSET: ${{ steps.locate.outputs.path }}
           ASSET_NAME: ${{ steps.locate.outputs.name }}
           SUMS: ${{ runner.temp }}/SHA256SUMS.txt
@@ -305,8 +335,8 @@ jobs:
           $lines = @(
             '### 打包结果'
             ''
-            "- 版本：``${{ needs.resolve.outputs.version }}``"
-            "- 上游 tag：``${{ needs.resolve.outputs.tag }}``"
+            "- 版本：``${{ matrix.version }}``"
+            "- 上游 tag：``${{ matrix.tag }}``"
             "- 结果：${{ job.status }}"
             "- 安装器：``${{ steps.locate.outputs.name }}``"
           )
